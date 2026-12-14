@@ -32,8 +32,21 @@
   #festive-accent.festive-dance{--festive-font:"Inter",system-ui,sans-serif;border-block-end-width:2px;letter-spacing:.025em}
   #festive-accent.festive-barber[data-season="christmas"]{background:#572736}
   `;
+  function renderNews(route){
+    const previous=document.getElementById('stepper-update-notices');
+    if(route!=='whatsnew'){previous?.remove();return;}
+    const root=document.getElementById('root');
+    if(previous||!root)return;
+    const panel=document.createElement('section');
+    panel.id='stepper-update-notices';
+    panel.setAttribute('aria-labelledby','stepper-update-notices-title');
+    panel.style.cssText='box-sizing:border-box;max-width:64rem;margin:1rem auto;padding:.9rem clamp(.9rem,3vw,1.5rem);background:#fff6e5;color:#34231b;border:1px solid #c6a258;border-left:.25rem solid #8a304c;font:1rem/1.45 system-ui;';
+    panel.innerHTML='<p style="color:#752a42;font-size:.8rem;font-weight:800;letter-spacing:.09em;text-transform:uppercase"><time datetime="2026-12-14">14 December 2026</time></p><h2 id="stepper-update-notices-title" style="font-size:1.35rem;font-weight:800;margin:.25rem 0 .55rem;">Latest updates</h2><ul style="list-style:disc;padding-left:1.25rem;display:grid;gap:.45rem;"><li><strong>Automatic offline mode.</strong> If the server is unavailable, you can still edit and save on this device. Cloud controls are hidden until the server returns.</li><li><strong>Remembered profile.</strong> If you last signed in here, this browser can show that profile and any cached copies from a successful sync. Cloud access still requires a verified sign-in.</li><li><strong>Seasonal styling.</strong> Festive accents switch with New Zealand dates and stay out of the editor.</li></ul>';
+    root.before(panel);
+  }
   function apply() {
     const route=document.documentElement.getAttribute('data-stepper-route');
+    renderNews(route);
     const id=themeAt(new Date()), main=['whatsnew','featured'].includes(route)?document.getElementById('root'):null, existing=document.getElementById('festive-accent');
     if(!id||!main){existing?.remove();return;}
     if(existing?.dataset.season===id)return;
