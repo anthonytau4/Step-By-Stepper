@@ -4,6 +4,11 @@
 
   const ROUTE_STORAGE_KEY = 'stepperRouteBootstrap';
   const rootPath = new URL('.', document.currentScript.src).pathname.replace(/\/$/, '');
+  const festive=document.createElement('script');
+  festive.src=rootPath+'/stepper-festive.js?v=1';
+  festive.async=true;
+  document.head.appendChild(festive);
+
 
   const ROUTES = {
     editor: '/editor/',
@@ -308,12 +313,32 @@
   function normalizeApiBase(value){ return String(value || '').trim().replace(/\/+$/, ''); }
   function apiBase(){ var saved = normalizeApiBase(window.STEPPER_API_BASE || localStorage.getItem(API_BASE_KEY) || ''); if (saved) return saved; if (location.hostname === 'localhost' || location.hostname === '127.0.0.1') return 'http://localhost:3000'; return DEFAULT_BACKEND_BASE; }
   function normalizePending(list){ var map = {}; (Array.isArray(list) ? list : []).forEach(function(item){ if (!item || !item.entry || !item.signature) return; map[String(item.signature)] = { entry:item.entry, signature:String(item.signature), reason:String(item.reason || 'autosave'), autosavedAt:String(item.autosavedAt || new Date().toISOString()), uploadAttempts:Math.max(0, Number(item.uploadAttempts || 0) || 0) }; }); return Object.keys(map).map(function(key){ return map[key]; }).sort(function(a,b){ return new Date(b.autosavedAt || 0) - new Date(a.autosavedAt || 0); }).slice(0, 24); }
-  function readSession(){ var active = readJson(SESSION_KEY, null); if (active && active.credential) { writeJson(GOOGLE_SIGNIN_CACHE_KEY, Object.assign({}, active, { cachedAt:new Date().toISOString() })); return active; } var cached = readJson(GOOGLE_SIGNIN_CACHE_KEY, null); if (cached && cached.credential) { writeJson(SESSION_KEY, cached); return cached; } return null; }
+  function readSession(){ try {localStorage.removeItem(GOOGLE_SIGNIN_CACHE_KEY);}catch(_){} return readJson(SESSION_KEY,null); }
   function readDanceEntry(){ var data = readJson(DATA_KEY, null); if (!data || !data.meta) return null; var meta = data.meta || {}; var sections = Array.isArray(data.sections) ? data.sections : []; var steps = sections.reduce(function(sum, section){ return sum + (section && Array.isArray(section.steps) ? section.steps.length : 0); }, 0); var title = String(meta.title || '').trim(); var choreographer = String(meta.choreographer || '').trim(); if (!title && !choreographer && !steps) return null; title = title || 'Untitled Dance'; choreographer = choreographer || 'Uncredited'; return { id:title.toLowerCase() + '|' + choreographer.toLowerCase(), title:title, choreographer:choreographer, country:String(meta.country || '').trim(), level:String(meta.level || 'Unlabelled').trim() || 'Unlabelled', counts:String(meta.counts || '-').trim() || '-', walls:String(meta.walls || '-').trim() || '-', music:String(meta.music || '').trim(), sections:sections.length, steps:steps, updatedAt:new Date().toISOString(), snapshot:{ data:data, phrasedTools:readJson(PHR_TOOLS_KEY, {}) } }; }
   function signature(entry){ if (!entry) return ''; try { return JSON.stringify({ title:entry.title, choreographer:entry.choreographer, counts:entry.counts, walls:entry.walls, steps:entry.steps, sections:entry.sections, data:entry.snapshot && entry.snapshot.data ? entry.snapshot.data : {} }); } catch (_) { return entry.id + '|' + entry.updatedAt; } }
   function writePending(list){ var normalized = normalizePending(list); if (normalized.length) writeJson(AUTOSAVE_CACHE_KEY, normalized); else localStorage.removeItem(AUTOSAVE_CACHE_KEY); try { window.dispatchEvent(new CustomEvent('stepper:pending-autosaves-changed', { detail:{ count:normalized.length } })); } catch (_) {} }
-  function cacheCurrent(reason){ var entry = readDanceEntry(); var sig = signature(entry); if (!entry || !sig) return false; var session = readSession(); var profile = session && session.profile ? session.profile : {}; entry.ownerEmail = String(entry.ownerEmail || profile.email || '').trim(); entry.ownerName = String(entry.ownerName || (session && session.displayName) || profile.name || '').trim(); entry.autosavedAt = new Date().toISOString(); var next = normalizePending(readJson(AUTOSAVE_CACHE_KEY, [])).filter(function(item){ return item.signature !== sig; }); next.unshift({ entry:entry, signature:sig, reason:String(reason || 'autosave'), autosavedAt:entry.autosavedAt, uploadAttempts:0 }); writePending(next); return true; }
-  async function uploadPending(){ if (busy) return false; var session = readSession(); if (!session || !session.credential) return false; var pending = normalizePending(readJson(AUTOSAVE_CACHE_KEY, [])); if (!pending.length) return false; busy = true; var remaining = []; var uploaded = false; try { for (var i = pending.length - 1; i >= 0; i -= 1) { var item = pending[i]; try { var response = await fetch(apiBase() + '/api/cloud-saves/upsert', { method:'POST', mode:'cors', credentials:'omit', headers:{ 'Content-Type':'application/json', Authorization:'Bearer ' + session.credential }, body:JSON.stringify({ entry:item.entry }) }); if (!response.ok) throw new Error('Upload failed'); uploaded = true; if (item.signature) localStorage.setItem(LAST_SAVED_SIGNATURE_KEY, item.signature); } catch (_) { remaining.push(Object.assign({}, item, { uploadAttempts:Math.max(0, Number(item.uploadAttempts || 0) || 0) + 1 })); } } writePending(remaining.reverse()); return uploaded; } finally { busy = false; } }
+  function cacheCurrent(reason){ var entry = readDanceEntry(); var sig = signature(entry); if (!entry || !sig) return false; var session = readSession(); var profile = session && session.profile ? session.profile : {}; entry.ownerEmail = String(entry.ownerEmail || profile.email || '').trim(); entry.ownerName = String(entry.ownerName || (session && session.displayName) || profile.name || '').trim(); entry.autosavedAt = new Date().toISOString(); var next = normalizePending(readJson(AUTOSAVE_CACHE_KEY, [])).filter(function(item){ return item.signature !== sig; }); next.unshift({ entry:entry, signature:sig, reason:window.__stepperCanAutoSync?.()?String(reason || 'autosave'):'device-only', autosavedAt:entry.autosavedAt, uploadAttempts:0 }); writePending(next); return true; }
+  async function uploadPending(){
+    if (busy || !window.__stepperCanAutoSync?.()) return false;
+    const session=readSession(), account=String(session?.profile?.email||'').trim().toLowerCase();
+    if (!session?.credential || !account) return false;
+    const pending=normalizePending(readJson(AUTOSAVE_CACHE_KEY,[])).filter(item=>item.reason!=='device-only' && String(item.entry.ownerEmail||'').trim().toLowerCase()===account);
+    if (!pending.length) return false;
+    busy=true;
+    const done=new Set();
+    try {
+      for (const item of pending.slice().reverse()) {
+        if (!window.__stepperCanAutoSync?.() || readSession()?.credential !== session.credential) break;
+        try {
+          const response=await fetch(apiBase()+'/api/cloud-saves/upsert',{method:'POST',mode:'cors',credentials:'omit',signal:AbortSignal.timeout(5000),headers:{'Content-Type':'application/json',Authorization:'Bearer '+session.credential},body:JSON.stringify({entry:item.entry})});
+          if(!response.ok) break;
+          done.add(item.signature);
+        } catch {break;}
+      }
+      if(done.size) writePending(normalizePending(readJson(AUTOSAVE_CACHE_KEY,[])).filter(item=>!(done.has(item.signature)&&String(item.entry.ownerEmail||'').trim().toLowerCase()===account&&item.reason!=='device-only')));
+      return done.size>0;
+    } finally { busy=false; }
+  }
   function maybeCacheDirty(reason){ var entry = readDanceEntry(); var sig = signature(entry); if (!sig) return false; if (sig === String(localStorage.getItem(LAST_SAVED_SIGNATURE_KEY) || '')) return false; return cacheCurrent(reason); }
   window.StepperAutosaveUploadCache = { cacheCurrent:cacheCurrent, uploadPending:uploadPending, pending:function(){ return normalizePending(readJson(AUTOSAVE_CACHE_KEY, [])); } };
   readSession();

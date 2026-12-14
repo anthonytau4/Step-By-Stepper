@@ -7,6 +7,83 @@
   const FEATURED_CHOREO_KEY = 'stepper_featured_choreo_v1';
   const CURRENT_REGISTRY_KEY = 'stepper_current_registry_id_v1';
   const SESSION_KEY = 'stepper_google_auth_session_v2';
+  const DEVICE_PROFILE_KEY = 'stepper_last_verified_profile_v1';
+  const DEVICE_SHELF_KEY = 'stepper_last_verified_cloud_shelf_v1';
+  const offlinePages = new Set(['admin','moderator','subscription','friends','notifications','pdfimport']);
+  let backendOnline = null;
+  let verifiedCredential = '';
+  let probeInFlight = null;
+  let manualSyncAfterOutage = false;
+  function hasOnlineSession(){
+    return backendOnline === true && !!verifiedCredential && verifiedCredential === state.session?.credential;
+  }
+  window.__stepperCanAutoSync = () => hasOnlineSession() && !manualSyncAfterOutage;
+  function cacheProfile(session){
+    if (!session?.profile) return;
+    const account = normalizeEmail(session.profile.email);
+    if (!account) return;
+    const previous = readJson(DEVICE_PROFILE_KEY, null);
+    try {
+      if (previous?.account !== account) localStorage.removeItem(DEVICE_SHELF_KEY);
+      writeJson(DEVICE_PROFILE_KEY, {account, label:String(session.displayName || session.profile.name || 'Last signed-in account').slice(0,120)});
+    } catch {}
+  }
+  function cacheShelf(items){
+    const account = normalizeEmail(state.session?.profile?.email);
+    if (!hasOnlineSession() || !account) return;
+    try {
+      const saved = [];
+      for (const item of items.slice(0,20)) {
+        if (!item?.snapshot?.data || typeof item.snapshot.data !== 'object') continue;
+        const {id,title,registryId,updatedAt,snapshot:{data,phrasedTools}} = item;
+        const row = {id,title,registryId,updatedAt,snapshot:{data,phrasedTools}};
+        if (JSON.stringify([...saved,row]).length > 1200000) continue;
+        saved.push(row);
+      }
+      writeJson(DEVICE_SHELF_KEY,{account,items:saved});
+    } catch {}
+  }
+  function cachedShelf(){
+    const profile = readJson(DEVICE_PROFILE_KEY,null);
+    const shelf = readJson(DEVICE_SHELF_KEY,null);
+    return profile?.account && profile.account === shelf?.account && Array.isArray(shelf.items) ? shelf.items : [];
+  }
+  function backendState(online){
+    if (backendOnline === online) return;
+    backendOnline = online;
+    if (!online) {
+      verifiedCredential = '';
+      manualSyncAfterOutage = true;
+      state.cloudSaves = [];
+      state.chatOpen = false;
+      state.savedDancesUiSignature = '';
+    }
+    document.documentElement.dataset.stepperConnection = online ? 'online' : 'offline';
+    window.dispatchEvent(new Event('stepper:connection-changed'));
+  }
+  function offlineProfileHtml(){
+    const profile = readJson(DEVICE_PROFILE_KEY,null);
+    return profile?.label ? '<p style="margin:.55rem 0;">Last signed in as <strong>'+escapeHtml(profile.label)+'</strong> on this device. This is a remembered profile, not an active sign-in.</p><button type="button" data-stepper-action="signout" class="stepper-google-cta">Forget this sign-in</button>' : '';
+  }
+  function renderConnection(){
+    const offline = backendOnline === false;
+    const root = document.documentElement;
+    const id = 'stepper-connection-notice';
+    let note = document.getElementById(id);
+    if (!offline) {note?.remove();return;}
+    if (!note) {
+      note = document.createElement('div'); note.id=id; note.setAttribute('role','status');
+      note.style.cssText='background:#372945;color:#fff8ea;border-bottom:2px solid #c6a258;padding:.5rem 1rem;text-align:center;font:600 .9rem/1.45 system-ui;';
+      note.textContent='Offline mode · You can keep editing and saving on this device. Cloud features are paused.';
+      document.body.prepend(note);
+    }
+    if (!document.getElementById(id+'-style')) {
+      const style=document.createElement('style');style.id=id+'-style';
+      style.textContent='html[data-stepper-connection=offline] :is(#stepper-google-admin-tab,#stepper-google-moderator-tab,#stepper-friends-tab,#stepper-notifications-tab,#stepper-pdf-tab,#stepper-google-subscription-tab,#stepper-featured-choreo-tab,[href="/friends/"],[href="/pdf-import/"],[href="/notifications/"],[href="/featured-choreo/"],#stepper-google-quick-actions){display:none!important}';
+      document.head.append(style);
+    }
+  }
+
   const LAST_SAVED_SIGNATURE_KEY = 'stepper_last_saved_signature_v1';
   const API_BASE_KEY = 'stepper_api_base_v1';
   const SIGNIN_PAGE_ID = 'stepper-google-signin-page';
@@ -229,36 +306,29 @@
   }
 
   async function probeApiBaseCandidate(base){
-    const normalized = normalizeApiBase(base);
-    if (!normalized) return null;
+    const controller = new AbortController();
+    const timer = setTimeout(()=>controller.abort(),2400);
     try {
-      const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
-      const timeoutId = controller ? setTimeout(() => controller.abort(), 2800) : null;
-      const response = await fetch(`${normalized}/api/health`, {
-        method: 'GET',
-        headers: { Accept: 'application/json' },
-        mode: 'cors',
-        signal: controller ? controller.signal : undefined
-      });
-      if (timeoutId) clearTimeout(timeoutId);
-      if (!response.ok) return null;
-      const data = await response.json().catch(() => null);
-      return data && data.ok ? normalized : null;
-    } catch {
-      return null;
-    }
+      const res = await fetch(normalizeApiBase(base)+'/api/health',{mode:'cors',cache:'no-store',signal:controller.signal,headers:{Accept:'application/json'}});
+      const data = res.ok ? await res.json().catch(()=>null) : null;
+      return data?.ok === true ? normalizeApiBase(base) : null;
+    } catch { return null; }
+    finally { clearTimeout(timer); }
   }
-
   async function chooseWorkingApiBase(preferred){
-    const candidates = getApiBaseCandidates(preferred);
-    for (const candidate of candidates) {
-      const working = await probeApiBaseCandidate(candidate);
-      if (working) {
-        saveApiBase(working);
-        return working;
+    if (probeInFlight) return probeInFlight;
+    probeInFlight=(async()=>{
+      let working=null;
+      if (navigator.onLine !== false) {
+        try { working=await Promise.any(getApiBaseCandidates(preferred).map(async base => {
+          const valid=await probeApiBaseCandidate(base); if(!valid)throw Error('Unavailable'); return valid;
+        })); } catch {}
       }
-    }
-    return normalizeApiBase(preferred) || DEFAULT_BACKEND_BASE;
+      if(working) saveApiBase(working);
+      backendState(!!working);
+      return working;
+    })();
+    try {return await probeInFlight;} finally {probeInFlight=null;}
   }
 
   function wireStartupBackendBase(){
@@ -2074,7 +2144,7 @@
 
   function saveSession(session){
     state.session = session && typeof session === 'object' ? session : null;
-    if (state.session) writeJson(SESSION_KEY, state.session);
+    if (state.session) { writeJson(SESSION_KEY, state.session); if(hasOnlineSession())cacheProfile(state.session); }
     else localStorage.removeItem(SESSION_KEY);
     state.suspension = state.session && state.session.suspension ? state.session.suspension : null;
     updateAdminTabVisibility();
@@ -2083,6 +2153,8 @@
 
   function clearSession(){
     state.cloudSaves = [];
+    verifiedCredential = '';
+    try { localStorage.removeItem(DEVICE_PROFILE_KEY);localStorage.removeItem(DEVICE_SHELF_KEY); } catch {}
     state.suspension = null;
     saveSession(null);
     try {
@@ -2165,6 +2237,7 @@
   }
 
   function isAdminSession(){
+    if (!hasOnlineSession()) return false;
     const role = String(state.session && state.session.role || '').trim().toLowerCase();
     return role === 'admin' || normalizeEmail(state.session && state.session.profile && state.session.profile.email) === normalizeEmail(ADMIN_EMAIL)
       || !!(state.session && state.session.isAdmin);
@@ -2535,6 +2608,7 @@
   }
 
   function openPage(pageName){
+    if (backendOnline === false && offlinePages.has(pageName)) pageName='signin';
     var validPages = { admin: 1, subscription: 1, signin: 1, friends: 1, glossary: 1, pdfimport: 1, settings: 1, music: 1, templates: 1, notifications: 1, tips: 1 };
     state.activePage = validPages[pageName] ? pageName : 'signin';
     const host = ensureHost();
@@ -2599,14 +2673,20 @@
   }
 
   async function fetchJson(path, options){
+    if (backendOnline !== true) throw Object.assign(new Error('Offline mode. Cloud features are paused.'),{status:503});
     const retryableStatuses = new Set([0, 404, 405, 502, 503, 504]);
-    const bases = String(path || '').startsWith('/api/') ? getApiBaseCandidates(state.apiBase) : [normalizeApiBase(state.apiBase) || DEFAULT_BACKEND_BASE];
+    const method=String(options?.method||'GET').toUpperCase();
+    const bases = method==='GET' && String(path || '').startsWith('/api/') ? getApiBaseCandidates(state.apiBase) : [normalizeApiBase(state.apiBase) || DEFAULT_BACKEND_BASE];
     let lastError = null;
     for (const base of bases) {
       const url = `${normalizeApiBase(base)}${path}`;
       try {
         const headers = Object.assign({ Accept: 'application/json' }, options && options.headers ? options.headers : {});
-        const response = await fetch(url, Object.assign({}, options || {}, { headers, mode: 'cors', credentials: 'omit' }));
+        const controller=new AbortController();
+        const timer=setTimeout(()=>controller.abort(),4500);
+        let response;
+        try { response=await fetch(url,Object.assign({},options||{},{headers,mode:'cors',credentials:'omit',signal:controller.signal})); }
+        finally { clearTimeout(timer); }
         let data = null;
         try {
           data = await response.json();
@@ -2630,6 +2710,7 @@
         const status = Number(error && error.status || 0);
         const retryable = !status || retryableStatuses.has(status) || /Failed to fetch|NetworkError|Load failed/i.test(String(error && error.message || ''));
         if (retryable && base !== bases[bases.length - 1]) continue;
+        if (retryable && (!status||[502,503,504].includes(status))) backendState(false);
         throw error;
       }
     }
@@ -2638,8 +2719,8 @@
 
   async function authFetch(path, options){
     const session = state.session;
-    if (!session || !session.credential) {
-      const error = new Error('Please sign in with Google first.');
+    if (!session?.credential || (path !== '/api/auth/me' && !hasOnlineSession())) {
+      const error = new Error('Please sign in with Google while online.');
       error.status = 401;
       throw error;
     }
@@ -2674,8 +2755,8 @@
     } catch (error) {
       state.config = {
         ok: false,
-        googleEnabled: !!FALLBACK_GOOGLE_CLIENT_ID,
-        googleClientId: FALLBACK_GOOGLE_CLIENT_ID,
+        googleEnabled: false,
+        googleClientId: null,
         error: error && error.message ? error.message : 'Could not reach backend.',
         source: 'frontend-fallback'
       };
@@ -2699,7 +2780,10 @@
     if (!state.session || !state.session.credential || state.busy.session) return null;
     state.busy.session = true;
     try {
+      const credential=state.session.credential;
       const data = await authFetch('/api/auth/me');
+      if (backendOnline!==true || state.session?.credential!==credential || !data.profile) return null;
+      verifiedCredential=credential;
       saveSession({
         credential: state.session.credential,
         profile: data.profile,
@@ -2780,6 +2864,8 @@
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ credential })
       });
+      if (backendOnline!==true || !data.profile) return;
+      verifiedCredential=credential;
       saveSession({
         credential,
         profile: data.profile,
@@ -2816,7 +2902,8 @@
     if (!container) return;
     const theme = themeClasses();
     container.innerHTML = '';
-    const effectiveClientId = (state.config && state.config.googleClientId) || FALLBACK_GOOGLE_CLIENT_ID;
+    if (backendOnline !== true || !state.config?.ok || !state.config.googleEnabled) return;
+    const effectiveClientId = state.config.googleClientId;
     if (!effectiveClientId) {
       container.innerHTML = `
         <button type="button" disabled class="stepper-google-cta ${theme.button}" style="width:280px;max-width:100%;opacity:.65;cursor:not-allowed">Sign in with Google</button>
@@ -3053,7 +3140,9 @@
     }
     try {
       const data = await authFetch('/api/cloud-saves');
+      if (!hasOnlineSession()) return [];
       state.cloudSaves = Array.isArray(data.items) ? data.items : [];
+      cacheShelf(state.cloudSaves);
       return state.cloudSaves;
     } catch {
       state.cloudSaves = [];
@@ -3090,7 +3179,7 @@
   }
 
   async function syncCurrentDanceToBackend(force){
-    if (state.busy.sync) return false;
+    if (!hasOnlineSession() || (manualSyncAfterOutage&&!force) || state.busy.sync) return false;
     if (!state.session || !state.session.credential) return false;
     const entry = buildCurrentDanceEntry();
     if (!entry) return false;
@@ -3104,9 +3193,10 @@
         body: JSON.stringify({ entry })
       });
       if (data && data.registryItem && data.registryItem.registryId) setCurrentRegistryId(data.registryItem.registryId);
+      if (force) manualSyncAfterOutage=false;
       state.lastSyncedSignature = signature;
       updateSavedSignature(signature);
-      if (data && Array.isArray(data.items)) state.cloudSaves = data.items;
+      if (data && Array.isArray(data.items)) {state.cloudSaves=data.items;cacheShelf(state.cloudSaves);}
       state.savedDancesUiSignature = '';
       renderPages();
       return true;
@@ -3402,7 +3492,7 @@
   function renderSaveButton(){
     const host = ensureSaveHost();
     const entry = buildCurrentDanceEntry();
-    const hasSession = !!(state.session && state.session.credential);
+    const hasSession = hasOnlineSession();
     const wide = window.innerWidth >= 980;
     const shouldShow = !!entry && hasSession && wide && !state.activePage;
     host.style.position = 'fixed';
@@ -4161,7 +4251,7 @@
       host.style.zIndex = '8500';
       document.body.appendChild(host);
     }
-    const hasSession = !!(state.session && state.session.credential);
+    const hasSession = hasOnlineSession();
     const entry = buildCurrentDanceEntry();
     const wide = window.innerWidth >= 980;
     if (!hasSession || !entry || !wide || state.activePage) { host.style.display='none'; host.innerHTML=''; return; }
@@ -4290,7 +4380,7 @@
   }
 
   function getSavedDancesUiSignature(){
-    const signedIn = !!(state.session && state.session.credential);
+    const signedIn = hasOnlineSession();
     const profile = signedIn ? (state.session.profile || {}) : null;
     const cloudSig = (state.cloudSaves || []).slice(0, 12).map(item => [
       item && item.id || '',
@@ -4357,7 +4447,21 @@
       body.insertBefore(wrap, body.firstElementChild || null);
     }
     const theme = themeClasses();
-    const signedIn = !!(state.session && state.session.credential);
+    if (backendOnline === false) {
+      const cached = cachedShelf();
+      const sig = 'offline:'+JSON.stringify(cached.map(i=>[i.id,i.updatedAt]));
+      if (wrap.dataset.stepperOfflineSig===sig && !force) return;
+      wrap.dataset.stepperOfflineSig=sig;
+      state.savedDancesUiSignature='';
+      wrap.innerHTML='<section class="border p-5 '+theme.panel+'"><h3 class="font-black">Offline · device saves</h3><p>Cloud sync is paused. Your local dances are still available below.</p>'+(cached.length?'<p>Copies from your last successful sync:</p><ul>'+cached.map((item,i)=>'<li><button type="button" data-offline-dance="'+i+'" class="stepper-google-cta '+theme.button+'">'+escapeHtml(item.title||'Untitled dance')+'</button></li>').join('')+'</ul>':'')+'</section>';
+      wrap.querySelectorAll('[data-offline-dance]').forEach(button=>button.addEventListener('click',()=>{
+        const item=cached[Number(button.dataset.offlineDance)];
+        if(item) loadDanceIntoWorksheet(item);
+      }));
+      return;
+    }
+    delete wrap.dataset.stepperOfflineSig;
+    const signedIn = hasOnlineSession();
     const profile = signedIn ? state.session.profile || {} : null;
     const uiSignature = getSavedDancesUiSignature();
     if (!force && wrap && state.savedDancesUiSignature === uiSignature) return;
@@ -4514,7 +4618,7 @@
     if (!page) return;
     const theme = themeClasses();
     const session = state.session;
-    const profile = session && session.profile ? session.profile : null;
+    const profile = hasOnlineSession() ? session.profile : null;
     const onlineCount = (state.presence && state.presence.onlineCount) || 0;
     const moderatorStatus = isAdminSession()
       ? 'Admin already has the full site controls.'
@@ -4524,6 +4628,11 @@
 
     page.className = `rounded-3xl border shadow-sm overflow-hidden ${theme.shell}`;
 
+    if (backendOnline === false) {
+      page.innerHTML='<div class="p-6"><h2 class="text-2xl font-black tracking-tight">Offline mode</h2><p>Google sign-in and cloud features are unavailable. The editor and device saves still work.</p>'+offlineProfileHtml()+'</div>';
+      page.querySelector('[data-stepper-action="signout"]')?.addEventListener('click',()=>{clearSession();renderPages(true);});
+      return;
+    }
     if (profile) {
       page.innerHTML = `
         <div class="px-6 py-5 border-b ${theme.panel}">
@@ -5200,6 +5309,8 @@
     }
     locateUi();
     ensureHost();
+    renderConnection();
+    if(backendOnline===false && offlinePages.has(state.activePage)) state.activePage='signin';
     renderSignInPage();
     renderSubscriptionPage();
     renderAdminPage();
@@ -5222,7 +5333,10 @@
     if (document.getElementById('stepper-saved-dances-page') && ((document.getElementById('stepper-saved-dances-page').offsetParent || document.getElementById('stepper-saved-dances-page').getClientRects().length) && getComputedStyle(document.getElementById('stepper-saved-dances-page')).display !== 'none')) patchSavedDancesPage();
     renderSaveButton();
     renderFeatureBadge();
-    renderSiteHelper();
+    if (backendOnline === true) {
+      const helper=document.getElementById('stepper-site-helper-host'); if(helper)helper.hidden=false;
+      renderSiteHelper();
+    } else { const helper=document.getElementById('stepper-site-helper-host'); if(helper)helper.hidden=true; }
     showNotificationToasts();
     return true;
   }
@@ -5244,7 +5358,7 @@
   }
 
   async function prime(){
-    const hideLoadingSplash = showWeirdLoadingSplash();
+    const hideLoadingSplash = () => {};
     installPathRouting();
     try {
       ensureStyles();
@@ -5252,7 +5366,7 @@
         const savedBase = normalizeApiBase(localStorage.getItem(API_BASE_KEY) || '');
         const preferredBase = (location.hostname === 'localhost' || location.hostname === '127.0.0.1') ? 'http://localhost:3000' : DEFAULT_BACKEND_BASE;
         if (!savedBase || savedBase === 'http://localhost:3000' || savedBase === 'https://localhost:3000' || savedBase === normalizeApiBase(location.origin)) saveApiBase(preferredBase);
-        await chooseWorkingApiBase(state.apiBase || preferredBase);
+        void reconnectStepByStepper(state.apiBase || preferredBase);
       }
       if (!locateUi()) return;
       ensureHost();
@@ -5260,22 +5374,7 @@
       wireStartupBackendBase();
       wireSecurityDeterrent();
       wireHotkeyFallback();
-      await refreshConfig();
-      await refreshPresence();
-      if (state.session && state.session.credential) {
-        await refreshSession();
-        await heartbeat();
-        await refreshCloudSaves();
-      state.savedDancesUiSignature = '';
-        await restoreLatestCloudSaveIfNeeded();
-        await syncCurrentDanceToBackend(false);
-        await refreshNotifications();
-        await refreshSubscription();
-        await confirmCheckoutIfPresent();
-        if (isAdminSession()) { await refreshAdminDances(); await refreshSubmissions(); await refreshGlossaryRequests(); }
-      }
-      await refreshGlossaryApproved();
-      await syncFeaturedFromBackend();
+      if (state.session?.profile && !readJson(DEVICE_PROFILE_KEY,null)) cacheProfile(state.session);
       renderPages();
       openPageFromCurrentPathIfNeeded();
     } finally {
@@ -5283,6 +5382,31 @@
     }
   }
 
+  let reconnectBusy=false;
+  async function reconnectStepByStepper(preferred){
+    if (reconnectBusy) return;
+    reconnectBusy=true;
+    try {
+      const working=await chooseWorkingApiBase(preferred||state.apiBase);
+      if(working) {
+        await refreshConfig();
+        if(state.session?.credential && !hasOnlineSession()) await refreshSession();
+        await Promise.allSettled([refreshPresence(),refreshGlossaryApproved(),syncFeaturedFromBackend(),...(hasOnlineSession()?[refreshCloudSaves(),refreshNotifications(),refreshSubscription()]:[])]);
+        if(hasOnlineSession()) {
+          if(!manualSyncAfterOutage && state.cloudSaves.length) await restoreLatestCloudSaveIfNeeded();
+          await confirmCheckoutIfPresent().catch(()=>{});
+        }
+      }
+    } finally {
+      reconnectBusy=false;
+      state.savedDancesUiSignature='';
+      scheduleRenderPages(70);
+    }
+  }
+  window.addEventListener('online',()=>void reconnectStepByStepper());
+  window.addEventListener('offline',()=>{backendState(false);scheduleRenderPages(70);});
+  window.addEventListener('stepper:connection-changed',()=>scheduleRenderPages(70));
+  setInterval(()=>{if(!document.hidden && backendOnline!==true)void reconnectStepByStepper();},45000);
   if (document.readyState === 'loading') {
     document.addEventListener('DOMContentLoaded', prime, { once:true });
   } else {
@@ -5333,8 +5457,12 @@
     event.returnValue = '';
   });
 
-  window.addEventListener('storage', () => {
-    if (state.session && state.session.credential) syncCurrentDanceToBackend(false);
+  window.addEventListener('storage', (event) => {
+    if (event.key===SESSION_KEY) {
+      const changed=readJson(SESSION_KEY,null);
+      if(changed?.credential!==state.session?.credential){verifiedCredential='';state.session=changed;state.cloudSaves=[];}
+    }
+    if (hasOnlineSession()) syncCurrentDanceToBackend(false);
     state.savedDancesUiSignature = '';
     scheduleRenderPages(2000);
   });
@@ -5383,6 +5511,7 @@
   state.ui.moderatorBtn = state.ui.moderatorBtn || null;
 
   function isModeratorSession(){
+    if (!hasOnlineSession()) return false;
     return !isAdminSession() && !!((state.session && state.session.isModerator) || (state.subscription && (state.subscription.isModerator || state.subscription.role === 'moderator')));
   }
 
@@ -6428,6 +6557,7 @@ Newest user question: ${question}`;
   };
 
   async function refreshLiveQueues(){
+    if (backendOnline!==true) return;
     const jobs = [];
     jobs.push(refreshPresence().catch(() => null));
     if (state.session && state.session.credential) {
