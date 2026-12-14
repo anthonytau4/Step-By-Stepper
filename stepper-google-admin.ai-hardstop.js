@@ -79,7 +79,7 @@
     }
     if (!document.getElementById(id+'-style')) {
       const style=document.createElement('style');style.id=id+'-style';
-      style.textContent='html[data-stepper-connection=offline] :is(#stepper-google-admin-tab,#stepper-google-moderator-tab,#stepper-friends-tab,#stepper-notifications-tab,#stepper-pdf-tab,#stepper-google-subscription-tab,#stepper-featured-choreo-tab,[href="/friends/"],[href="/pdf-import/"],[href="/notifications/"],[href="/featured-choreo/"],#stepper-google-quick-actions){display:none!important}';
+      style.textContent='html[data-stepper-connection=offline] :is(#stepper-google-admin-tab,#stepper-google-moderator-tab,#stepper-friends-tab,#stepper-notifications-tab,#stepper-pdf-tab,#stepper-google-subscription-tab,#stepper-featured-choreo-tab,[href="/friends/"],[href="/pdf-import/"],[href="/notifications/"],[href="/featured-choreo/"],#stepper-google-quick-actions,[data-stepper-online-only],[data-action=push-local-cloud]){display:none!important}';
       document.head.append(style);
     }
   }
@@ -4448,6 +4448,12 @@
     }
     const theme = themeClasses();
     if (backendOnline === false) {
+      page.querySelector('[data-action="save-current-cloud"]')?.closest('.rounded-2xl')?.setAttribute('data-stepper-online-only','');
+      for(const label of page.querySelectorAll('div,h3')) {
+        const title=label.textContent.trim();
+        if(title==='Cloud save front end')label.closest('.rounded-2xl')?.setAttribute('data-stepper-online-only','');
+        if(title==='Cloud saves' && label.matches('h3'))label.closest('section')?.setAttribute('data-stepper-online-only','');
+      }
       const cached = cachedShelf();
       const sig = 'offline:'+JSON.stringify(cached.map(i=>[i.id,i.updatedAt]));
       if (wrap.dataset.stepperOfflineSig===sig && !force) return;
